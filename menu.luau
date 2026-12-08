@@ -2090,7 +2090,16 @@ function menu.dop_create()
 					--
 					items = {
 						{ type = "button", text = "Auto Farm", key = "auto_farm", callback = farming.farm },
-						{ type = "button", text = "Sprinker", key = "sprinkler", callback = farming.farm },
+						{
+							type = "button",
+							text = "Sprinkler",
+							key = "sprinkler",
+							callback = function(enabled)
+								if enabled then
+									farming.sprinkler(true)
+								end
+							end,
+						},
 						{ type = "button", text = "Tool", key = "dig", callback = farming.dig },
 						{
 							type = "addlistchose",
@@ -2120,14 +2129,14 @@ function menu.dop_create()
 					opened = true,
 					items = {
 						{ type = "button", text = "Bubble", key = "bubble", callback = farming.farm },
-						{ type = "button", text = "Priority Tokens", key = "no_priotiy_tokens", callback = farming.farm },
-						{ type = "button", text = "Priority Drops", key = "no_priority_drops", callback = farming.farm },
-						{ type = "button", text = "Massles", key = "massles" },
+						{ type = "button", text = "No Token Category Priority", key = "no_priotiy_tokens", callback = farming.farm },
+						{ type = "button", text = "No Drop Category Priority", key = "no_priority_drops", callback = farming.farm },
+						{ type = "button", text = "Massless", key = "massles" },
 						{ type = "button", text = "Sprouts", key = "sprout" },
 						{ type = "button", text = "Puffshrooms", key = "puffshrooms" },
 						{
 							type = "slider",
-							text = "Mssles(1stud)",
+							text = "Massless Density",
 							key = "massles_slider",
 							min = 1,
 							max = 10,
@@ -2195,7 +2204,7 @@ function menu.dop_create()
 						{ type = "button", text = "Balloon", key = "balloon" },
 						{
 							type = "addlistchose",
-							text = "Standart Mask",
+							text = "Standard Mask",
 							key = "mask",
 							list = mod.data.mask,
 							allow_none = false,
@@ -2276,7 +2285,16 @@ function menu.dop_create()
 					opened = true,
 					--
 					items = {
-						{ type = "button", text = "Auto Hive", key = "auto_hive", callback = convert.autoHive },
+						{
+							type = "button",
+							text = "Auto Hive",
+							key = "auto_hive",
+							callback = function(enabled)
+								if enabled then
+									farming.farm()
+								end
+							end,
+						},
 					},
 				},
 			},
