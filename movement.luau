@@ -22,6 +22,7 @@ local find = {
 local movement = {}
 local savedCollide = {}
 local move, noCollision
+local moveState
 local noclipEnabled = false
 
 function movement.conAF(...)
@@ -43,9 +44,10 @@ end
 
 function movement.jump(...)
 	local a = {...}
-	local humanoid = find.player.Character:WaitForChild("Humanoid")
+	local character = find.player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	if not humanoid then
-		return
+		return false
 	end
 
 	if a[1] then
@@ -63,19 +65,20 @@ end
 
 function movement.control(...)
 	local a = {...}
-	local humanoid = find.player.Character:FindFirstChildOfClass("Humanoid")
+	local character = find.player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local function block(...)
 		return Enum.ContextActionResult.Sink
 	end
 
 	if a[1] == true then
-		find.contextactionservice:BindActionAtPriority("BlockPlayerMovement", block, false, Enum.ContextActionPriority.High.Value + 1, Enum.PlayerActions.CharacterForward,
+		find.contextactionservice:BindActionAtPriority("NectarMovementControl", block, false, Enum.ContextActionPriority.High.Value + 1, Enum.PlayerActions.CharacterForward,
 			Enum.PlayerActions.CharacterBackward, Enum.PlayerActions.CharacterLeft, Enum.PlayerActions.CharacterRight, Enum.PlayerActions.CharacterJump)
 		if humanoid then
 			humanoid.Jump = false; humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
 		end
 	else
-		find.contextactionservice:UnbindAction("BlockPlayerMovement")
+		find.contextactionservice:UnbindAction("NectarMovementControl")
 		if humanoid then
 			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
 		end
@@ -115,9 +118,7 @@ function movement.noClip(...)
 				part.CanCollide = false
 			else
 				local orig = savedCollide[part]
-				if orig == nil then
-					part.CanCollide = (part.Name == "HumanoidRootPart")
-				else
+				if orig ~= nil then
 					part.CanCollide = orig
 				end
 			end
@@ -186,104 +187,43 @@ function movement.findActivateButton()
 	return nil
 end
 
-local function activateButton(...)
-	local button = movement.findActivateButton()
-	if not button then
-		warn("ActivateButton not found")
-		return false
-	end
-
-	local waitStart = tick()
-	while tick() - waitStart < 3 do
-		if button.Visible and button.AbsoluteSize.X > 0 then break end
-		task.wait(0.05)
-		button = movement.findActivateButton() or button
-	end
-
-	local pos = button.AbsolutePosition
-	local size = button.AbsoluteSize
-	if size.X <= 0 or size.Y <= 0 then
-		warn("ActivateButton has no size")
-		return false
-	end
-
-	local cx = pos.X + (size.X / 2)
-	local cy = pos.Y + (size.Y / 2)
-	local inset = find.guiservice:GetGuiInset()
-	local clickY = cy + inset.Y
-
-	local VU = game:GetService("VirtualUser")
-	pcall(function()
-		find.virtual:SendMouseButtonEvent(cx, clickY, 0, false, game, 1)
-	end)
-	pcall(function()
-		find.virtual:SendMouseButtonEvent(cx, clickY, 1, false, game, 1)
-	end)
-	pcall(function()
-		find.virtual:SendKeyEvent(false, Enum.KeyCode.ButtonR2, false, game)
-	end)
-	pcall(function()
-		VU:Button1Up(Vector2.new(cx, clickY))
-	end)
-
-	pcall(function()
-		VU:CaptureController()
-	end)
-	pcall(function()
-		VU:ReleaseController(Vector2.new(cx, clickY))
-	end)
-
-	task.wait(0.05)
-
-	pcall(function()
-		find.virtual:SendMouseMoveEvent(cx, clickY, false, game)
-	end)
-	task.wait(0.08)
-
-	pcall(function()
-		VU:CaptureController()
-		VU:ClickButton1(Vector2.new(cx, clickY))
-	end)
-	task.wait(0.05)
-
-	pcall(function()
-		find.virtual:SendMouseButtonEvent(cx, clickY, 0, true, game, 1)
-	end)
-	task.wait(0.05)
-	pcall(function()
-		find.virtual:SendMouseButtonEvent(cx, clickY, 0, false, game, 1)
-	end)
-
-	task.wait(0.1)
-	pcall(function()
-		find.virtual:SendMouseButtonEvent(cx, clickY, 0, true, game, 1)
-	end)
-	task.wait(0.05)
-	pcall(function()
-		find.virtual:SendMouseButtonEvent(cx, clickY, 0, false, game, 1)
-	end)
-
-	return true
-end
-
-function movement.stop()
+local function finishMove(success, callback)
 	if move then
 		move:Disconnect()
 		move = nil
 	end
+
+	local state = moveState
+	moveState = nil
 	movement.noClip(false)
 	actives["move"] = false
+
+	if state and state.humanoid and state.humanoid.Parent then
+		for _, stateInfo in ipairs(state.enabledStates) do
+			state.humanoid:SetStateEnabled(stateInfo.state, stateInfo.enabled)
+		end
+		state.humanoid.PlatformStand = state.platformStand
+		if state.humanoid.Health > 0 then
+			state.humanoid:ChangeState(success and Enum.HumanoidStateType.Running or Enum.HumanoidStateType.GettingUp)
+		end
+	end
+
+	if success and callback then
+		task.spawn(callback)
+	end
+end
+
+function movement.stop()
+	finishMove(false)
 end
 
 function movement.move(...)
 	local a = {...}
-	
-	local function place_field(...)
-		local a = {...}
-		local field = a[1]
+
+	local function placeField(field)
 		local cfr; local siz
 		if not field then
-			return print("not field")
+			return nil
 		end
 		
 		if typeof(field) == "string" then
@@ -292,7 +232,7 @@ function movement.move(...)
 		end
 		
 		if not field then
-			return print("not field x2")
+			return nil
 		end
 		
 		if field:IsA("BasePart") then
@@ -304,8 +244,8 @@ function movement.move(...)
 			return
 		end
 		
-		local h = .4; local marginX = math.min(6, siz.X * .15); local marginZ = math.min(6, siz.Z * .15)
-		local x = siz.X / 2 - marginX; local z = siz.Z / 2 - marginZ; local spotX = 0
+		local h = .4; local marginX = math.min(6, siz.X * .15)
+		local x = siz.X / 2 - marginX; local spotX = 0
 		
 		local position = string.lower(mod.data.actives["position_field"] or "center")
 		if position == "left" then 
@@ -318,133 +258,96 @@ function movement.move(...)
 		return cfr:PointToWorldSpace(l)
 	end
 	
-	local function fly(...)
-		if move then
-			move:Disconnect()
-			move = nil
+	local function fly(target, speed, callback)
+		if typeof(target) ~= "Vector3" then
+			return false
 		end
-		
-		movement.noClip(true)
-		
-		local a = {...}
-		if not find.player.Character:WaitForChild("Humanoid") then
-			return
-		end
-		
+
+		movement.stop()
 		local character = find.player.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart")
-		if not root then
-			if a[4] then
-				actives["move"] = false
-				--movement.noClip(false)
-				task.spawn(a[4])
-			end
-			return
+		if not humanoid or not root or humanoid.Health <= 0 then
+			return false
 		end
-		
-		local prevPlatformStand = humanoid.PlatformStand
-		local states = {
+
+		local stateTypes = {
 			Enum.HumanoidStateType.Landed,
 			Enum.HumanoidStateType.Running,
 			Enum.HumanoidStateType.RunningNoPhysics,
 			Enum.HumanoidStateType.Climbing,
 			Enum.HumanoidStateType.Swimming,
 		}
+		local enabledStates = {}
+		for _, stateType in ipairs(stateTypes) do
+			enabledStates[#enabledStates + 1] = {
+				state = stateType,
+				enabled = humanoid:GetStateEnabled(stateType),
+			}
+		end
+		moveState = {
+			humanoid = humanoid,
+			platformStand = humanoid.PlatformStand,
+			enabledStates = enabledStates,
+		}
 
 		local startRoot = root.CFrame.Rotation
-		local distance = (root.Position - a[1]).Magnitude
-		local flySpeed = math.clamp(math.max(distance, 16), 16, 100)
-		local start = tick()
-		local timeout = distance / flySpeed
-		
-		--movement.noClip(true)
+		local flySpeed = math.clamp(tonumber(speed) or 40, 1, 120)
+		if (root.Position - target).Magnitude <= 2 then
+			finishMove(true, callback)
+			return true
+		end
+
+		movement.noClip(true)
 		humanoid.PlatformStand = true
-		humanoid:SetStateEnabled(Enum.HumanoidStateType.Landed, false)
-		humanoid:SetStateEnabled(Enum.HumanoidStateType.Running, false)
-		humanoid:SetStateEnabled(Enum.HumanoidStateType.RunningNoPhysics, false)
-		humanoid:SetStateEnabled(Enum.HumanoidStateType.Climbing, false)
-		humanoid:SetStateEnabled(Enum.HumanoidStateType.Swimming, false)
+		for _, stateType in ipairs(stateTypes) do
+			humanoid:SetStateEnabled(stateType, false)
+		end
 		
 		move = find.prerender:Connect(function(dt)
-			local char = find.player.Character
-			if not char then
-				actives["move"] = false
-				movement.noClip(false)
-				if move then move:Disconnect() move = nil end
-				if a[4] then task.spawn(a[4]) end
+			if find.player.Character ~= character or not root.Parent or not humanoid.Parent or humanoid.Health <= 0 then
+				finishMove(false)
 				return
 			end
-			
-			local rootPart = find.player.Character:WaitForChild("HumanoidRootPart")
-			if not rootPart then
-				actives["move"] = false
-				movement.noClip(false)
-				move:Disconnect()
-				if a[4] then
-					task.spawn(a[4])
-				end
-				return
-			end
-			
+
 			if humanoid:GetState() ~= Enum.HumanoidStateType.Freefall then
 				humanoid:ChangeState(Enum.HumanoidStateType.Freefall)
 			end
 			
-			local dir = a[1] -  rootPart.Position
+			local dir = target - root.Position
 			local dist = dir.Magnitude
-			if dist <= 2 or actives["auto_farm"] ~= true then		
-				humanoid:SetStateEnabled(Enum.HumanoidStateType.Landed, true)
-				humanoid:SetStateEnabled(Enum.HumanoidStateType.Running, true)
-				humanoid:SetStateEnabled(Enum.HumanoidStateType.RunningNoPhysics, true)
-				humanoid:SetStateEnabled(Enum.HumanoidStateType.Climbing, true)
-				humanoid:SetStateEnabled(Enum.HumanoidStateType.Swimming, true)
-				humanoid:ChangeState(Enum.HumanoidStateType.Running)
-				humanoid.PlatformStand = prevPlatformStand
-				
-				movement.noClip(false)
-				actives["move"] = false
-				move:Disconnect()
-				if a[4] then
-					task.spawn(a[4])
-				end
-				--print("moved end")
+			if dist <= 2 then
+				finishMove(true, callback)
+				return
+			elseif actives["auto_farm"] ~= true then
+				finishMove(false)
 				return
 			end
 			
 			local step = math.min(flySpeed * dt, dist)
-			local newPos = rootPart.Position + dir.Unit * step
-			rootPart.CFrame = CFrame.new(newPos) * startRoot
-			rootPart.AssemblyLinearVelocity = Vector3.zero
-			rootPart.AssemblyAngularVelocity = Vector3.zero
+			local newPos = root.Position + dir.Unit * step
+			root.CFrame = CFrame.new(newPos) * startRoot
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.AssemblyAngularVelocity = Vector3.zero
 		end)
+		actives["move"] = true
+		return true
 	end
 	
 	if a[1] == "go_to_field" then
 		local zones = workspace:FindFirstChild("FlowerZones")
-		if not zones or not actives["auto_farm"] then
-			if a[4] then
-				task.spawn(a[4])
-			end
-			return print("not fields or not auto farm or not humanoid")
+		if not zones or actives["auto_farm"] ~= true then
+			return false
 		end
-		
-		local found = false
-		for _, v in ipairs(zones:GetChildren()) do
-			if v.Name == a[3] then
-				found = true
-				local position = place_field(v)
-				--print(position)
-				actives["move"] = true
-				fly(position, tonumber(a[2]) or 40, a[3], a[4])
-				break
-			end
+		local targetField = a[3]
+		if typeof(targetField) == "string" then
+			targetField = zones:FindFirstChild(targetField)
 		end
-		
-		if not found and a[4] then
-			task.spawn(a[4])
+		if not targetField or targetField.Parent ~= zones then
+			return false
 		end
-		
+		local position = placeField(targetField)
+		return fly(position, a[2], a[4])
 		
 	elseif a[1] == "hive" then
 		
@@ -470,6 +373,7 @@ function movement.move(...)
 		
 		if not hivePos then
 			if not actives["auto_hive"] then
+				actives["move"] = false
 				return false
 			end
 			
@@ -514,9 +418,7 @@ function movement.move(...)
 		
 		target = hivePos
 
-		fly(target, tonumber(a[2]) or 40, "hive", a[4])
-
-		return true
+		return fly(target, a[2], a[4])
 		--
 	elseif a[1] == "move" then
 		local target = a[3]
@@ -532,10 +434,7 @@ function movement.move(...)
 			return false
 		end
 		
-		actives["move"] = true
-		fly(a[3], tonumber(a[4]) or 40, a[3], a[4])
-		
-		return true
+		return fly(target, a[2], a[4])
 	end
 	
 	return false
