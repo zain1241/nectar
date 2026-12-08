@@ -481,54 +481,91 @@ function convert.convert(...)
 		return nil
 	end
 
-	-- Проверяет шарик рядом с МОИМ ульем (не рядом с игроком!)
-	local function hasHiveBalloon()
+	-- Ищет шар рядом с ульем или персонажем; сам экземпляр нужен,
+	-- чтобы продолжить отслеживание, даже когда шар улетит от улья.
+	local function findHiveBalloon()
 		local balloons = workspace:FindFirstChild("Balloons")
-		if not balloons then return false end
+		if not balloons then return nil end
 		local hiveBalloons = balloons:FindFirstChild("HiveBalloons")
-		if not hiveBalloons then return false end
+		if not hiveBalloons then return nil end
 
 		local hive = getMyHive()
-		if not hive then
-			-- без своего улья — считаем по любому
-			for _, obj in ipairs(hiveBalloons:GetChildren()) do
-				if obj:IsA("Model") or obj:IsA("BasePart") then return true end
-			end
-			return false
-		end
-
-		local spawnPos = hive:FindFirstChild("SpawnPos")
 		local hivePos
-		if spawnPos then
-			if spawnPos:IsA("BasePart") then hivePos = spawnPos.Position
-			elseif spawnPos:IsA("Vector3Value") then hivePos = spawnPos.Value
-			elseif spawnPos:IsA("CFrameValue") then hivePos = spawnPos.Value.Position
-			elseif spawnPos:IsA("Attachment") then hivePos = spawnPos.WorldPosition
+		if hive then
+			local spawnPos = hive:FindFirstChild("SpawnPos")
+			if spawnPos then
+				if spawnPos:IsA("BasePart") then hivePos = spawnPos.Position
+				elseif spawnPos:IsA("Vector3Value") then hivePos = spawnPos.Value
+				elseif spawnPos:IsA("CFrameValue") then hivePos = spawnPos.Value.Position
+				elseif spawnPos:IsA("Attachment") then hivePos = spawnPos.WorldPosition
+				end
 			end
 		end
-		if not hivePos then return false end
 
-		for _, obj in ipairs(hiveBalloons:GetChildren()) do
-			if obj:IsA("Model") or obj:IsA("BasePart") then
-				local pos
-				if obj:IsA("Model") then
-					local root = obj:FindFirstChild("BalloonRoot") or obj.PrimaryPart
-					if not root then root = obj:FindFirstChildWhichIsA("BasePart", true) end
-					pos = root and root.Position
-				else
-					pos = obj.Position
+		local character = find.player.Character
+		local playerRoot = character and character:FindFirstChild("HumanoidRootPart")
+		local playerPos = playerRoot and playerRoot.Position
+		local nearestBalloon, nearestDistance
+
+		local function checkPart(part)
+			local position = part.Position
+			local distance
+			if playerPos then
+				local dx = position.X - playerPos.X
+				local dz = position.Z - playerPos.Z
+				distance = math.sqrt(dx * dx + dz * dz)
+				if distance <= 80 then
+					return distance
 				end
-				if pos then
-					-- BalloonRoot may be high above the hive; compare XZ only.
-					local dx = pos.X - hivePos.X
-					local dz = pos.Z - hivePos.Z
-					if math.sqrt(dx * dx + dz * dz) <= 20 then
-						return true
+			end
+			if hivePos then
+				local dx = position.X - hivePos.X
+				local dz = position.Z - hivePos.Z
+				local hiveDistance = math.sqrt(dx * dx + dz * dz)
+				if hiveDistance <= 20 and (not distance or hiveDistance < distance) then
+					return hiveDistance
+				end
+			end
+			return nil
+		end
+
+		for _, obj in ipairs(hiveBalloons:GetDescendants()) do
+			local isBalloonObject = obj:IsA("Model")
+				or (obj:IsA("BasePart") and not obj:FindFirstAncestorOfClass("Model"))
+			if isBalloonObject then
+				local parts = {}
+				if obj:IsA("BasePart") then
+					table.insert(parts, obj)
+				else
+					local root = obj:FindFirstChild("BalloonRoot", true) or obj.PrimaryPart
+					if root and root:IsA("BasePart") then
+						table.insert(parts, root)
+					end
+					for _, descendant in ipairs(obj:GetDescendants()) do
+						if descendant:IsA("BasePart") and descendant ~= root then
+							table.insert(parts, descendant)
+						end
+					end
+				end
+
+				for _, part in ipairs(parts) do
+					local distance = checkPart(part)
+					if distance and (not nearestDistance or distance < nearestDistance) then
+						nearestBalloon = obj
+						nearestDistance = distance
 					end
 				end
 			end
 		end
-		return false
+		return nearestBalloon
+	end
+
+	local function hasHiveBalloon()
+		return findHiveBalloon() ~= nil
+	end
+
+	local function isBalloonStillInWorld(balloon)
+		return balloon ~= nil and balloon.Parent ~= nil and balloon:IsDescendantOf(workspace)
 	end
 
 	-- Ждём появления + исчезновения
@@ -537,14 +574,20 @@ function convert.convert(...)
 		appearWait = tonumber(appearWait) or 60
 
 		-- It may have appeared during conversion and disappeared before this check.
-		local seen = hasHiveBalloon() or convert.__sawBalloonDuringConvert == true
+		local balloon = convert.__balloonInstanceDuringConvert or findHiveBalloon()
+		local seen = balloon ~= nil or convert.__sawBalloonDuringConvert == true
 		if not seen then
 			print("[balloon] waiting for appear (max " .. appearWait .. "s)...")
 			local appearDeadline = tick() + appearWait
 			while tick() < appearDeadline
 				and currentJob()
 				and actives["auto_farm"] == true do
-				if hasHiveBalloon() then seen = true break end
+				balloon = findHiveBalloon()
+				if balloon then
+					seen = true
+					convert.__balloonInstanceDuringConvert = balloon
+					break
+				end
 				task.wait(0.2)
 			end
 		end
@@ -558,7 +601,13 @@ function convert.convert(...)
 		local start = tick()
 		local warnedTimeout = false
 		while currentJob() and actives["auto_farm"] == true do
-			if not hasHiveBalloon() then
+			local stillPresent
+			if balloon then
+				stillPresent = isBalloonStillInWorld(balloon)
+			else
+				stillPresent = hasHiveBalloon()
+			end
+			if not stillPresent then
 				print(("[balloon] gone after %.1fs"):format(tick() - start))
 				return true
 			end
@@ -650,8 +699,8 @@ function convert.convert(...)
 									farmModule.__fieldRouteInProgress = false
 									if movement.stop then pcall(movement.stop) end
 								end
-								-- Give the balloon time to spawn, then wait until it vanishes.
-								waitForBalloonToDisappear(300, 4)
+								-- Give the balloon time to replicate, then wait until it vanishes.
+								waitForBalloonToDisappear(300, 30)
 							end
 						end
 						-- Always release the lock when the wait ends or is cancelled.
@@ -836,12 +885,17 @@ function convert.convert(...)
 	-- Начинаем следить за шариком с самого старта конвертации.
 	-- Он может появиться в любой момент, не только после pollen=0.
 	convert.__sawBalloonDuringConvert = false
+	convert.__balloonInstanceDuringConvert = nil
 	convert.__balloonWatchJobId = jobId
 
 	task.spawn(function()
 		while convert.__jobId == jobId and not finished do
-			if hasHiveBalloon() then
+			local balloon = findHiveBalloon()
+			if balloon then
 				convert.__sawBalloonDuringConvert = true
+				if not convert.__balloonInstanceDuringConvert then
+					convert.__balloonInstanceDuringConvert = balloon
+				end
 			end
 			task.wait(0.2)
 		end
