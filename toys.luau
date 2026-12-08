@@ -22,17 +22,14 @@ local INTERVAL = 3661
 local timerStart = tick()
 
 local function fire(name)
-	local ok, err = pcall(function()
-		local events = find.replicatedstorage:FindFirstChild("Events")
-		if not events then
-			return
-		end
-		local toy = events:FindFirstChild("ToyEvent")
-		if not toy then
-			return
-		end
-		toy:FireServer(name)
-	end)
+	local events = find.replicatedstorage:FindFirstChild("Events")
+	local toy = events and events:FindFirstChild("ToyEvent")
+	if not toy or not toy:IsA("RemoteEvent") then
+		warn("ToyEvent RemoteEvent not found:", name)
+		return false
+	end
+
+	local ok, err = pcall(toy.FireServer, toy, name)
 	if not ok then
 		warn("fireServer failed:", name, err)
 		return false
@@ -41,9 +38,13 @@ local function fire(name)
 end
 
 local function fireBoosters()
-	fire("Field Booster")
-	fire("Blue Field Booster")
-	fire("Red Field Booster")
+	local succeeded = false
+	for _, name in ipairs({ "Field Booster", "Blue Field Booster", "Red Field Booster" }) do
+		if fire(name) then
+			succeeded = true
+		end
+	end
+	return succeeded
 end
 
 task.spawn(function()
@@ -52,21 +53,21 @@ task.spawn(function()
 
 		local elapsed = tick() - timerStart
 		if elapsed >= INTERVAL then
-			local fired = false
+			local attempted = false
 
 			if actives["wealth"] then
+				attempted = true
 				if fire("Wealth Clock") then
 					print("wealth clock fired")
 				end
-				fired = true
 			end
 
 			if actives["boosters"] then
 				fireBoosters()
-				fired = true
+				attempted = true
 			end
 			
-			if fired then
+			if attempted then
 				timerStart = tick()
 			end
 		end
