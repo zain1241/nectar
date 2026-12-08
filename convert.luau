@@ -25,11 +25,23 @@ local find = {
 
 local convert = {}
 local noCollision, aconvert
+local savedCollide = {}
 
 local function getFarmingModule()
 	if farming then return farming end
+	if mod.farming then return mod.farming end
+	if convert.farming then return convert.farming end
 	local modules = rawget(env, "__NECTAR_MODULES")
 	return modules and modules.farming or nil
+end
+
+function convert.setFarmingModule(module)
+	if type(module) ~= "table" then
+		return false
+	end
+	farming = module
+	mod.farming = module
+	return true
 end
 
 local function hasPendingSpecial()
@@ -80,6 +92,9 @@ function convert.noClip(...)
 				if not c then return end
 				for _, v in ipairs(c:GetDescendants()) do
 					if parts[v.Name] and v:IsA("BasePart") then
+						if savedCollide[v] == nil then
+							savedCollide[v] = v.CanCollide
+						end
 						v.CanCollide = false
 					end
 				end
@@ -92,30 +107,33 @@ function convert.noClip(...)
 		end
 		local character = find.player.Character
 		if character then
-			for _, v in ipairs(character:GetChildren()) do
-				if parts[v.Name] and v:IsA("BasePart") then
-					v.CanCollide = true
+			for _, v in ipairs(character:GetDescendants()) do
+				local original = savedCollide[v]
+				if original ~= nil then
+					v.CanCollide = original
 				end
 			end
 		end
+		table.clear(savedCollide)
 	end
 end
 
 function convert.control(...)
 	local a = {...}
-	local humanoid = find.player.Character:FindFirstChildOfClass("Humanoid")
+	local character = find.player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local function block(...)
 		return Enum.ContextActionResult.Sink
 	end
 
 	if a[1] == true then
-		find.contextactionservice:BindActionAtPriority("BlockPlayerMovement", block, false, Enum.ContextActionPriority.High.Value + 1, Enum.PlayerActions.CharacterForward,
+		find.contextactionservice:BindActionAtPriority("NectarConvertControl", block, false, Enum.ContextActionPriority.High.Value + 1, Enum.PlayerActions.CharacterForward,
 			Enum.PlayerActions.CharacterBackward, Enum.PlayerActions.CharacterLeft, Enum.PlayerActions.CharacterRight, Enum.PlayerActions.CharacterJump)
 		if humanoid then
 			humanoid.Jump = false; humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
 		end
 	else
-		find.contextactionservice:UnbindAction("BlockPlayerMovement")
+		find.contextactionservice:UnbindAction("NectarConvertControl")
 		if humanoid then
 			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
 		end
@@ -201,6 +219,12 @@ end
 
 function convert.autoHive(...)
 	if convert.__running or convert.__retryScheduled then return end
+	if actives["auto_farm"] ~= true then
+		return false
+	end
+	if actives["auto_hive"] ~= true then
+		return false
+	end
 	local character = find.player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local root = character and character:FindFirstChild("HumanoidRootPart")
@@ -210,6 +234,49 @@ function convert.autoHive(...)
 		return
 	end
 
+	local farmModule = getFarmingModule()
+	if farmModule then farmModule.__goingToHive = true end
+	local function releaseHiveLock()
+		if farmModule then farmModule.__goingToHive = false end
+	end
+	convert.__hiveMoveId = (convert.__hiveMoveId or 0) + 1
+	local hiveMoveId = convert.__hiveMoveId
+	local farmTripId = farmModule and farmModule.__hiveTripId
+	local function moveToHive(position, hiveId)
+		local completed = false
+		local function isCurrentMove()
+			return convert.__hiveMoveId == hiveMoveId
+				and actives["auto_farm"] == true
+				and (not farmModule or farmModule.__hiveTripId == farmTripId)
+		end
+
+		local accepted = movement.move("hive", actives["walkspeed"], position, function()
+			if completed or not isCurrentMove() then return end
+			completed = true
+			task.wait(1)
+			if isCurrentMove() then
+				convert.convert()
+			end
+		end, hiveId)
+		if accepted == false then
+			completed = true
+			releaseHiveLock()
+			return false
+		end
+
+		task.delay(65, function()
+			if completed or not isCurrentMove() then return end
+			completed = true
+			if movement.stop then pcall(movement.stop) end
+			releaseHiveLock()
+			warn("[convert] movement to hive timed out")
+			if farmModule and type(farmModule.farm) == "function" then
+				task.spawn(farmModule.farm)
+			end
+		end)
+		return true
+	end
+
 	actives["convert"] = false
 
 	convert.noClip(false)
@@ -217,13 +284,7 @@ function convert.autoHive(...)
 
 	local hivePos, hiveID = convert.getHive()
 	if hivePos then
-		local farmModule = getFarmingModule()
-		if farmModule then farmModule.__goingToHive = true end
-		movement.move("hive", actives["walkspeed"], hivePos, function()
-			task.wait(1)
-			convert.convert()
-		end, hiveID)
-		return
+		return moveToHive(hivePos, hiveID)
 	end
 
 	local events = game:GetService("ReplicatedStorage"):FindFirstChild("Events")
@@ -231,6 +292,7 @@ function convert.autoHive(...)
 
 	if not claimHive then
 		warn("not claimHive")
+		releaseHiveLock()
 		return
 	end
 
@@ -250,6 +312,7 @@ function convert.autoHive(...)
 		end
 		if #free == 0 then
 			warn("not found free hive")
+			releaseHiveLock()
 			return
 		end
 		targetHiveId = free[find.random:NextInteger(1, #free)]
@@ -257,6 +320,7 @@ function convert.autoHive(...)
 		targetHiveId = tonumber(tostring(hiveChoice):match("%d+"))
 		if not targetHiveId or not isHiveFree(targetHiveId) then
 			warn("hive", hiveChoice, "not free")
+			releaseHiveLock()
 			return
 		end
 	end
@@ -267,6 +331,7 @@ function convert.autoHive(...)
 
 	if not ok then
 		warn("claimHive failed:", err)
+		releaseHiveLock()
 		return
 	end
 
@@ -281,17 +346,13 @@ function convert.autoHive(...)
 
 	if not newPos then
 		warn("not hive (id:", targetHiveId, ")")
+		releaseHiveLock()
 		return
 	end
 
 	--print(newPos)
 
-	local farmModule = getFarmingModule()
-	if farmModule then farmModule.__goingToHive = true end
-	movement.move("hive", actives["walkspeed"], newPos, function()
-		task.wait(1)
-		convert.convert()
-	end, newId)
+	return moveToHive(newPos, newId)
 end
 
 function convert.get_pollen_info()
@@ -332,9 +393,7 @@ end
 function convert.convert(...)
 	-- Prevent overlapping conversion controllers. Multiple ToggleHoneyMaking calls
 	-- can turn conversion off and spawn duplicate pollers that keep farming in a loop.
-	local waitingFarm = getFarmingModule()
-	if convert.__running or convert.__retryScheduled
-		or (waitingFarm and waitingFarm.__waitingForBalloon == true) then
+	if convert.__running or convert.__retryScheduled then
 		return false
 	end
 
@@ -422,91 +481,70 @@ function convert.convert(...)
 		return nil
 	end
 
-	-- HiveBalloonInstance may be a Folder. Track the real visible balloon body,
-	-- not just the persistent Folder/template or its changing distance to the hive.
-	local function getBalloonPosition(obj)
-		if not obj then return nil end
-		if obj:IsA("BasePart") then return obj.Position end
+	-- Проверяет шарик рядом с МОИМ ульем (не рядом с игроком!)
+	local function hasHiveBalloon()
+		local balloons = workspace:FindFirstChild("Balloons")
+		if not balloons then return false end
+		local hiveBalloons = balloons:FindFirstChild("HiveBalloons")
+		if not hiveBalloons then return false end
 
-		local root = obj:FindFirstChild("BalloonRoot", true)
-		if root and root:IsA("BasePart") then return root.Position end
-		if root and root:IsA("Attachment") then return root.WorldPosition end
-
-		local body = obj:FindFirstChild("BalloonBody", true)
-		if body and body:IsA("BasePart") then return body.Position end
-		if obj:IsA("Model") and obj.PrimaryPart then return obj.PrimaryPart.Position end
-		local part = obj:FindFirstChildWhichIsA("BasePart", true)
-		return part and part.Position or nil
-	end
-
-	local function isVisibleBalloon(obj)
-		if not obj or not obj.Parent then return false end
-		local body = obj:IsA("BasePart") and obj or obj:FindFirstChild("BalloonBody", true)
-		if body and body:IsA("BasePart") then
-			return body.Parent ~= nil and body.Transparency < 1
+		local hive = getMyHive()
+		if not hive then
+			-- без своего улья — считаем по любому
+			for _, obj in ipairs(hiveBalloons:GetChildren()) do
+				if obj:IsA("Model") or obj:IsA("BasePart") then return true end
+			end
+			return false
 		end
 
-		-- Fallback for game versions where the visible sphere has another name.
-		for _, part in ipairs(obj:GetDescendants()) do
-			if part:IsA("BasePart") and part.Name ~= "BalloonRoot" and part.Transparency < 1 then
-				return true
+		local spawnPos = hive:FindFirstChild("SpawnPos")
+		local hivePos
+		if spawnPos then
+			if spawnPos:IsA("BasePart") then hivePos = spawnPos.Position
+			elseif spawnPos:IsA("Vector3Value") then hivePos = spawnPos.Value
+			elseif spawnPos:IsA("CFrameValue") then hivePos = spawnPos.Value.Position
+			elseif spawnPos:IsA("Attachment") then hivePos = spawnPos.WorldPosition
+			end
+		end
+		if not hivePos then return false end
+
+		for _, obj in ipairs(hiveBalloons:GetChildren()) do
+			if obj:IsA("Model") or obj:IsA("BasePart") then
+				local pos
+				if obj:IsA("Model") then
+					local root = obj:FindFirstChild("BalloonRoot") or obj.PrimaryPart
+					if not root then root = obj:FindFirstChildWhichIsA("BasePart", true) end
+					pos = root and root.Position
+				else
+					pos = obj.Position
+				end
+				if pos then
+					-- BalloonRoot may be high above the hive; compare XZ only.
+					local dx = pos.X - hivePos.X
+					local dz = pos.Z - hivePos.Z
+					if math.sqrt(dx * dx + dz * dz) <= 20 then
+						return true
+					end
+				end
 			end
 		end
 		return false
 	end
 
-	local function findHiveBalloon()
-		local balloons = workspace:FindFirstChild("Balloons")
-		local hiveBalloons = balloons and balloons:FindFirstChild("HiveBalloons")
-		if not hiveBalloons then return nil end
-
-		local hive = getMyHive()
-		local hivePos
-		if hive then
-			local spawnPos = hive:FindFirstChild("SpawnPos")
-			if spawnPos then
-				if spawnPos:IsA("BasePart") then hivePos = spawnPos.Position
-				elseif spawnPos:IsA("Vector3Value") then hivePos = spawnPos.Value
-				elseif spawnPos:IsA("CFrameValue") then hivePos = spawnPos.Value.Position
-				elseif spawnPos:IsA("Attachment") then hivePos = spawnPos.WorldPosition
-				end
-			end
-		end
-
-		for _, obj in ipairs(hiveBalloons:GetChildren()) do
-			if isVisibleBalloon(obj) then
-				local pos = getBalloonPosition(obj)
-				if pos then
-					if not hivePos then return obj end
-					local dx, dz = pos.X - hivePos.X, pos.Z - hivePos.Z
-					if math.sqrt(dx * dx + dz * dz) <= 20 then
-						return obj
-					end
-				end
-			end
-		end
-		return nil
-	end
-
-	local function hasHiveBalloon()
-		return findHiveBalloon() ~= nil
-	end
-
-	-- Wait for appearance, then follow that specific visible balloon instance.
-	-- Distance is used only to initially identify the balloon near our hive;
-	-- once found, moving/swaying outside the radius cannot end the wait.
+	-- Ждём появления + исчезновения
 	local function waitForBalloonToDisappear(maxWait, appearWait)
-		maxWait = tonumber(maxWait) or 60
+		maxWait    = tonumber(maxWait)    or 60
 		appearWait = tonumber(appearWait) or 60
 
-		local trackedBalloon = findHiveBalloon() or convert.__sawBalloonInstanceDuringConvert
-		local seen = trackedBalloon ~= nil or convert.__sawBalloonDuringConvert == true
+		-- It may have appeared during conversion and disappeared before this check.
+		local seen = hasHiveBalloon() or convert.__sawBalloonDuringConvert == true
 		if not seen then
 			print("[balloon] waiting for appear (max " .. appearWait .. "s)...")
 			local appearDeadline = tick() + appearWait
-			while tick() < appearDeadline and actives["auto_farm"] == true do
-				trackedBalloon = findHiveBalloon()
-				if trackedBalloon then seen = true break end
+			while tick() < appearDeadline
+				and currentJob()
+				and actives["auto_farm"] == true do
+				if hasHiveBalloon() then seen = true break end
 				task.wait(0.2)
 			end
 		end
@@ -518,39 +556,19 @@ function convert.convert(...)
 
 		print("[balloon] detected, waiting for disappear...")
 		local start = tick()
-		local missingSince = nil
 		local warnedTimeout = false
-		while actives["auto_farm"] == true do
-			local trackedVisible = isVisibleBalloon(trackedBalloon)
-			if trackedVisible then
-				missingSince = nil
-			else
-				-- If one balloon was removed and another one spawned at this hive,
-				-- track the replacement instead of mistaking it for completion.
-				local replacement = findHiveBalloon()
-				if replacement and replacement ~= trackedBalloon then
-					trackedBalloon = replacement
-					missingSince = nil
-				else
-					missingSince = missingSince or tick()
-					-- Debounce short visibility/replication gaps.
-					if tick() - missingSince >= 1.25 then
-						print(("[balloon] gone after %.1fs"):format(tick() - start))
-						convert.__sawBalloonDuringConvert = false
-						convert.__sawBalloonInstanceDuringConvert = nil
-						return true
-					end
-				end
+		while currentJob() and actives["auto_farm"] == true do
+			if not hasHiveBalloon() then
+				print(("[balloon] gone after %.1fs"):format(tick() - start))
+				return true
 			end
-
 			if not warnedTimeout and maxWait > 0 and tick() - start >= maxWait then
 				warn(("[balloon] still present after %ds; continuing to wait"):format(maxWait))
 				warnedTimeout = true
 			end
 			task.wait(0.2)
 		end
-
-		print("[balloon] wait cancelled because AutoFarm stopped")
+		print("[balloon] wait cancelled because AutoFarm stopped or conversion job changed")
 		return false
 	end
 
@@ -579,15 +597,15 @@ function convert.convert(...)
 			convert.__retryCount = 0
 			convert.__retryScheduled = false
 
-			-- Lock movement before yielding. Also wait during Puffshroom/Sprout
-			-- conversions; their resume callbacks must not run until the balloon is gone.
-			local shouldWaitForBalloon = actives["balloon"] == true
+			-- Lock AutoFarm before yielding: otherwise the watchdog sees the player
+			-- standing at the hive and starts a competing route back to the field.
+			local shouldWaitForBalloon = actives["balloon"] == true and not hasPendingSpecial()
 			if farmModule then
 				farmModule.__waitingForBalloon = shouldWaitForBalloon
 				if shouldWaitForBalloon then
+					-- Invalidate any stale field-route callback from before conversion.
 					farmModule.__fieldRouteId = (farmModule.__fieldRouteId or 0) + 1
 					farmModule.__fieldRouteInProgress = false
-					farmModule.__hiveTripId = (farmModule.__hiveTripId or 0) + 1
 					if movement.stop then pcall(movement.stop) end
 				end
 			end
@@ -596,7 +614,7 @@ function convert.convert(...)
 			if actives["auto_farm"] == true then
 				task.defer(function()
 					task.wait(0.25)
-					if actives["auto_farm"] ~= true then
+					if not currentJob() or actives["auto_farm"] ~= true then
 						farmModule = getFarmingModule()
 						if farmModule then farmModule.__waitingForBalloon = false end
 						setGoingToHive(false)
@@ -612,20 +630,43 @@ function convert.convert(...)
 						pcall(farmModule.resetCharacterState)
 					end
 
-					if shouldWaitForBalloon and actives["balloon"] == true then
-						if farmModule then farmModule.__waitingForBalloon = true end
-						waitForBalloonToDisappear(300, 4)
-					end
+					-- A special-event callback is waiting for __conversionFinishedAt
+					-- and will resume its own target. Do not launch a competing field route.
+					--if not hasPendingSpecial() then
+					--	farmModule = getFarmingModule()
+					--	if farmModule and type(farmModule.farm) == "function" then
+					--		farmModule.farm()
+					--	end
+					--end
 
-					farmModule = getFarmingModule()
-					if farmModule then farmModule.__waitingForBalloon = false end
-					setGoingToHive(false)
-
-					-- Special-event callbacks resume their own target after convertAndWait
-					-- observes the released wait lock. Normal AutoFarm resumes here.
-					if actives["auto_farm"] == true and not hasPendingSpecial()
-						and farmModule and type(farmModule.farm) == "function" then
-						farmModule.farm()
+					if not hasPendingSpecial() then
+						farmModule = getFarmingModule()
+						if farmModule and type(farmModule.farm) == "function" then
+							if actives["balloon"] == true then
+								-- Re-assert the lock in case a special-event state changed during the defer.
+								if farmModule.__waitingForBalloon ~= true then
+									farmModule.__waitingForBalloon = true
+									farmModule.__fieldRouteId = (farmModule.__fieldRouteId or 0) + 1
+									farmModule.__fieldRouteInProgress = false
+									if movement.stop then pcall(movement.stop) end
+								end
+								-- Give the balloon time to spawn, then wait until it vanishes.
+								waitForBalloonToDisappear(300, 4)
+							end
+						end
+						-- Always release the lock when the wait ends or is cancelled.
+						if farmModule then farmModule.__waitingForBalloon = false end
+						setGoingToHive(false)
+						if currentJob() and actives["auto_farm"] == true
+							and farmModule and type(farmModule.farm) == "function" then
+							if farmModule.__fieldRouteInProgress then
+								farmModule.__fieldRouteInProgress = false
+							end
+							farmModule.farm()
+						end
+					else
+						if farmModule then farmModule.__waitingForBalloon = false end
+						setGoingToHive(false)
 					end
 				end)
 			else
@@ -795,15 +836,12 @@ function convert.convert(...)
 	-- Начинаем следить за шариком с самого старта конвертации.
 	-- Он может появиться в любой момент, не только после pollen=0.
 	convert.__sawBalloonDuringConvert = false
-	convert.__sawBalloonInstanceDuringConvert = nil
 	convert.__balloonWatchJobId = jobId
 
 	task.spawn(function()
 		while convert.__jobId == jobId and not finished do
-			local balloon = findHiveBalloon()
-			if balloon then
+			if hasHiveBalloon() then
 				convert.__sawBalloonDuringConvert = true
-				convert.__sawBalloonInstanceDuringConvert = balloon
 			end
 			task.wait(0.2)
 		end
@@ -853,8 +891,6 @@ function convert.convert(...)
 
 	return true
 end
-print(123123)
-
 function convert.equip_mask(name)
 	--print(2)
 
@@ -872,10 +908,14 @@ function convert.equip_mask(name)
 		return false
 	end
 
-	item:InvokeServer("Equip", {Mute = false, Type = name, Category = "Accessory"})
-	--print(2)
-
-	return true
+	local ok, result = pcall(function()
+		return item:InvokeServer("Equip", {Mute = false, Type = name, Category = "Accessory"})
+	end)
+	if not ok then
+		warn("failed to equip mask:", result)
+		return false
+	end
+	return result ~= false
 end
 
 function convert.honey_mask()	
