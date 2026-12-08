@@ -26,6 +26,9 @@ local farming = {}
 local noCollision, field, dig, walkSpeedLock
 local sprinklerPlace = false; farmingActive = false
 local lastConvertTime = tick()
+local savedFarmingCollide = {}
+local savedMassless = setmetatable({}, { __mode = "k" })
+local savedRootPhysics = setmetatable({}, { __mode = "k" })
 
 local queue = {
 	auto_farm = {},
@@ -95,6 +98,9 @@ function farming.noClip(...)
 				if not c then return end
 				for _, v in ipairs(c:GetDescendants()) do
 					if parts[v.Name] and v:IsA("BasePart") then
+						if savedFarmingCollide[v] == nil then
+							savedFarmingCollide[v] = v.CanCollide
+						end
 						v.CanCollide = false
 					end
 				end
@@ -107,30 +113,33 @@ function farming.noClip(...)
 		end
 		local character = find.player.Character
 		if character then
-			for _, v in ipairs(character:GetChildren()) do
-				if parts[v.Name] and v:IsA("BasePart") then
-					v.CanCollide = true
+			for _, v in ipairs(character:GetDescendants()) do
+				local original = savedFarmingCollide[v]
+				if original ~= nil then
+					v.CanCollide = original
 				end
 			end
 		end
+		table.clear(savedFarmingCollide)
 	end
 end
 
 function farming.control(...)
 	local a = {...}
-	local humanoid = find.player.Character:FindFirstChildOfClass("Humanoid")
+	local character = find.player.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	local function block(...)
 		return Enum.ContextActionResult.Sink
 	end
 
 	if a[1] == true then
-		find.contextactionservice:BindActionAtPriority("BlockPlayerMovement", block, false, Enum.ContextActionPriority.High.Value + 1, Enum.PlayerActions.CharacterForward,
+		find.contextactionservice:BindActionAtPriority("NectarFarmingControl", block, false, Enum.ContextActionPriority.High.Value + 1, Enum.PlayerActions.CharacterForward,
 			Enum.PlayerActions.CharacterBackward, Enum.PlayerActions.CharacterLeft, Enum.PlayerActions.CharacterRight, Enum.PlayerActions.CharacterJump)
 		if humanoid then
 			humanoid.Jump = false; humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, false)
 		end
 	else
-		find.contextactionservice:UnbindAction("BlockPlayerMovement")
+		find.contextactionservice:UnbindAction("NectarFarmingControl")
 		if humanoid then
 			humanoid:SetStateEnabled(Enum.HumanoidStateType.Jumping, true)
 		end
@@ -279,6 +288,22 @@ function farming.lockWalkSpeed()
 		walkSpeedLock = nil
 	end
 
+	local function restoreMassProperties()
+		for part, original in pairs(savedMassless) do
+			if part.Parent then
+				part.Massless = original
+			end
+		end
+		table.clear(savedMassless)
+
+		for root, original in pairs(savedRootPhysics) do
+			if root.Parent then
+				root.CustomPhysicalProperties = original.value
+			end
+		end
+		table.clear(savedRootPhysics)
+	end
+
 	walkSpeedLock = farming.conAF(
 		find.prerender, 2,
 		function(delta)
@@ -298,18 +323,28 @@ function farming.lockWalkSpeed()
 					if root then
 						for _, part in ipairs(character:GetDescendants()) do
 							if part:IsA("BasePart") and part ~= root then
+								if savedMassless[part] == nil then
+									savedMassless[part] = part.Massless
+								end
 								part.Massless = true
 							end
 						end
+						if savedRootPhysics[root] == nil then
+							savedRootPhysics[root] = { value = root.CustomPhysicalProperties }
+						end
 						local cur = root.CurrentPhysicalProperties
-						root.CustomPhysicalProperties = PhysicalProperties.new(slider, cur.Friction, cur.Elasticity, cur.FrictionWeight, cur.ElasticityWeight)
+						local density = math.clamp(tonumber(slider) or 2, 0.01, 100)
+						root.CustomPhysicalProperties = PhysicalProperties.new(density, cur.Friction, cur.Elasticity, cur.FrictionWeight, cur.ElasticityWeight)
 					end
+				else
+					restoreMassProperties()
 				end
 
 				if humanoid.WalkSpeed ~= want then
 					humanoid.WalkSpeed = want
 				end
 			else
+				restoreMassProperties()
 				if walkSpeedLock then
 					walkSpeedLock:Disconnect()
 					walkSpeedLock = nil
@@ -589,27 +624,21 @@ local function moveWithTimeout(mode, speed, destination, callback, timeout, onFa
 		end
 	end)
 
-	local ok, err = pcall(function()
-		mod.movement.move(mode, speed, destination, finish)
+	local ok, accepted = pcall(function()
+		return mod.movement.move(mode, speed, destination, finish)
 	end)
 	if not ok then
-		fail(err)
+		fail(accepted)
+	elseif accepted == false then
+		fail("movement request was rejected")
 	end
 end
 
 -- Hand field return back to the normal AutoFarm route.
 -- This avoids competing movement callbacks and guarantees the main loop rebuilds its route.
-local function requestFieldRecovery(reason, targetField)
+local function requestFieldRecovery(reason)
 	if actives["auto_farm"] ~= true then
 		return
-	end
-
-	if targetField then
-		local zones = workspace:FindFirstChild("FlowerZones")
-		if zones and zones:FindFirstChild(targetField) then
-			farming.__puffReturnField = targetField
-			actives["field"] = targetField
-		end
 	end
 
 	farming.__forceFieldReturn = true
@@ -620,9 +649,6 @@ local function requestFieldRecovery(reason, targetField)
 
 	task.delay(2, function()
 		if farming.__forceFieldReturn and actives["auto_farm"] == true and not farmingActive then
-			if farming.__puffReturnField then
-				actives["field"] = farming.__puffReturnField
-			end
 			farming.__forceFieldReturn = nil
 			task.spawn(function()
 				farming.farm()
@@ -666,15 +692,6 @@ local function convertAndWait(isCurrent, label)
 			previousFinishedAt = finishedAt
 
 			if converter.__conversionSuccess == true then
-				-- A successful honey conversion is not complete for the event route
-				-- until the hive balloon has disappeared and convert.lua releases this lock.
-				while farming.__waitingForBalloon == true
-					and actives["auto_farm"] == true do
-					local okCurrent, current = pcall(isCurrent)
-					if not okCurrent or current ~= true then return false end
-					task.wait(0.2)
-				end
-				if actives["auto_farm"] ~= true then return false end
 				return true
 			end
 
@@ -1243,27 +1260,16 @@ function farming.puffsrooms(...)
 		end
 
 		local puffField = getZone(position)
-		local zones = workspace:FindFirstChild("FlowerZones")
-		local returnField = farming.__puffOrigField or farming.__puffReturnField
-		if not (type(returnField) == "string" and zones and zones:FindFirstChild(returnField)) then
-			local selectedField = actives["field"]
-			if type(selectedField) == "string" and zones and zones:FindFirstChild(selectedField) then
-				returnField = selectedField
-			elseif type(puffField) == "string" and zones and zones:FindFirstChild(puffField) then
-				returnField = puffField
-			else
-				returnField = nil
-			end
-		end
+		local returnField = farming.__puffOrigField or actives["field"] or puffField
 		if returnField then
-			farming.__puffReturnField = returnField
 			actives["field"] = returnField
 		end
 
-		-- Reuse AutoFarm's normal route, but pin the destination until it is reached.
+		-- Reuse AutoFarm's normal route instead of starting a competing move.
+		-- This avoids waiting for an event-local go_to_field callback that may never fire.
 		if movement.stop then pcall(movement.stop) end
 		clearPuffState()
-		requestFieldRecovery("Puffshroom collection finished; routing back to the selected field", returnField)
+		requestFieldRecovery("Puffshroom collection finished; routing back to the selected field")
 	end
 
 	local function findNextShroom()
@@ -1508,13 +1514,9 @@ function farming.farm(...)
 		farming.__goingToHive = false
 	end
 
-
 	if not status then
 		farming.__waitingForBalloon = false
-		if farming.__puffReturnField then
-			actives["field"] = farming.__puffReturnField
-			farming.__puffReturnField = nil
-		end
+		farming.__hiveTripId = (farming.__hiveTripId or 0) + 1
 		-- Invalidate any pending return-to-field movement when AutoFarm is disabled.
 		farming.__fieldRouteId = (farming.__fieldRouteId or 0) + 1
 		farming.__fieldRouteInProgress = false
@@ -1599,12 +1601,18 @@ function farming.farm(...)
 	local hivePos, hiveId = farming.getHive()
 	--print(hivePos, hiveId, "423")
 	if hivePos == nil and hiveId == nil then
-		print(hivePos, hiveId)
-		mod.convert.autoHive()
+		if actives["auto_hive"] == true then
+			farming.__missingHiveWarning = nil
+			mod.convert.autoHive()
+		elseif not farming.__missingHiveWarning then
+			warn("[farming] no hive is assigned and Auto Hive is disabled")
+			farming.__missingHiveWarning = true
+		end
 		table.clear(queue["auto_farm"])
 		table.clear(queue["tokens"])
 		return
 	end
+	farming.__missingHiveWarning = nil
 
 	local field = actives["field"]
 	local fields = workspace:FindFirstChild("FlowerZones")
@@ -1878,9 +1886,6 @@ function farming.farm(...)
 					continue
 				end
 
-				if farming.__puffReturnField then
-					actives["field"] = farming.__puffReturnField
-				end
 				local zones = workspace:FindFirstChild("FlowerZones")
 				if actives["field"] == "" or actives["field"] == false or actives["field"] == nil then
 					field = nil
@@ -2172,10 +2177,6 @@ function farming.farm(...)
 			if not actives["auto_farm"] then
 				return
 			end
-			if farming.__puffReturnField then
-				actives["field"] = farming.__puffReturnField
-				farming.__puffReturnField = nil
-			end
 			--warn("[farming] reached field; resuming AutoFarm")
 			if not farmingActive then
 				task.spawn(metod)
@@ -2206,8 +2207,6 @@ function farming.farm(...)
 		end)
 	end
 end
-
-print(123123)
 
 task.spawn(function()
 	task.wait(2)
@@ -2246,6 +2245,7 @@ local function respawn(...)
 		farming.__waitingForBalloon = false
 		farming.__forceFieldReturn = nil
 		farming.__fieldRouteId = (farming.__fieldRouteId or 0) + 1
+		farming.__hiveTripId = (farming.__hiveTripId or 0) + 1
 		farming.__fieldRouteInProgress = false
 		farming.__fieldRouteRetries = 0
 		farming.__groundTicks = 0
