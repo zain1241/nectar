@@ -9,13 +9,14 @@ local data, farming, menu, convert, movement, utils, toys
 if loaded and loaded.data and loaded.farming and loaded.menu and loaded.convert and loaded.movement and loaded.utils and loaded.toys then
 	data, farming, menu, convert, movement, utils, toys = loaded.data, loaded.farming, loaded.menu, loaded.convert, loaded.movement, loaded.utils, loaded.toys
 else
-	data = require(script:WaitForChild("data"))
-	farming = require(script:WaitForChild("farming"))
-	menu = require(script:WaitForChild("menu"))
-	convert = require(script:WaitForChild("convert"))
-	movement = require(script:WaitForChild("movement"))
-	utils = require(script:WaitForChild("utils"))
-	toys = require(script:WaitForChild("toys"))
+	local moduleRoot = script.Parent
+	data = require(moduleRoot:WaitForChild("data"))
+	farming = require(moduleRoot:WaitForChild("farming"))
+	menu = require(moduleRoot:WaitForChild("menu"))
+	convert = require(moduleRoot:WaitForChild("convert"))
+	movement = require(moduleRoot:WaitForChild("movement"))
+	utils = require(moduleRoot:WaitForChild("utils"))
+	toys = require(moduleRoot:WaitForChild("toys"))
 end
 
 assert(type(data) == "table" and type(data.actives) == "table", "client: data not loaded")
@@ -25,9 +26,13 @@ assert(type(convert) == "table", "client: convert not loaded")
 assert(type(movement) == "table", "client: movement not loaded")
 assert(type(utils) == "table", "client: utils not loaded")
 assert(type(toys) == "table", "client: toys not loaded")
+if type(convert.setFarmingModule) == "function" then
+	convert.setFarmingModule(farming)
+else
+	convert.farming = farming
+end
 
 -- Cached services
-local RunService = game:GetService("RunService")
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local VirtualUser = game:GetService("VirtualUser")
@@ -49,7 +54,7 @@ local CONFIG_FILE = "Nectar_config.json"
 local actives = data.actives
 
 local function saveConfig()
-	if not writefile then return end
+	if type(writefile) ~= "function" then return end
 
 	local saveActives = {}
 	for key, value in pairs(actives) do
@@ -59,25 +64,49 @@ local function saveConfig()
 	end
 
 	local ok, encoded = pcall(jsonEncode, HttpService, { actives = saveActives })
-	if ok then
-		pcall(writefile, CONFIG_FILE, encoded)
+	if not ok then
+		warn("failed to encode config:", encoded)
+		return
+	end
+
+	local written, writeError = pcall(writefile, CONFIG_FILE, encoded)
+	if not written then
+		warn("failed to write config:", writeError)
 	end
 end
 
 local function loadConfig()
-	if not isfile or not readfile then return end
-	if not isfile(CONFIG_FILE) then return end
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then return end
+	local existsOk, exists = pcall(isfile, CONFIG_FILE)
+	if not existsOk then
+		warn("failed to check config file:", exists)
+		return
+	end
+	if not exists then return end
 
 	local ok, content = pcall(readfile, CONFIG_FILE)
-	if not ok or not content or content == "" then return end
+	if not ok then
+		warn("failed to read config:", content)
+		return
+	end
+	if type(content) ~= "string" or content == "" then return end
 
 	local ok2, decoded = pcall(jsonDecode, HttpService, content)
-	if not ok2 or type(decoded) ~= "table" then return end
+	if not ok2 or type(decoded) ~= "table" then
+		warn("failed to decode config:", decoded)
+		return
+	end
 
 	local saved = decoded.actives
 	if type(saved) == "table" then
 		for key, value in pairs(saved) do
-			if key ~= "script_name" and key ~= "position_script" then
+			local default = actives[key]
+			local isPriorityTable = (key == "token_priorities" or key == "drops_priorities")
+				and type(value) == "table"
+			local validType = default ~= nil and type(value) == type(default)
+			local validNumber = type(value) ~= "number" or value == value
+			if key ~= "script_name" and key ~= "position_script"
+				and (validType or isPriorityTable) and validNumber then
 				actives[key] = value
 			end
 		end
@@ -102,8 +131,11 @@ local WALKSPEED_KEY = "walkspeed"
 
 local function characterAdded(character)
 	local humanoid = character:WaitForChild("Humanoid")
-	character:WaitForChild("HumanoidRootPart")
-	humanoid.WalkSpeed = actives[WALKSPEED_KEY]
+	if not character:WaitForChild("HumanoidRootPart") then return end
+	local speed = tonumber(actives[WALKSPEED_KEY])
+	if speed then
+		humanoid.WalkSpeed = math.clamp(speed, 1, 120)
+	end
 end
 
 local ok, err = xpcall(menu.client_menu, debug.traceback)
@@ -116,7 +148,14 @@ if playerCharacter then
 	task_spawn(characterAdded, playerCharacter)
 end
 
-LocalPlayer.CharacterAdded:Connect(characterAdded)
+local workerId = (tonumber(env.__NECTAR_CLIENT_WORKER_ID) or 0) + 1
+env.__NECTAR_CLIENT_WORKER_ID = workerId
+
+local previousCharacterConnection = env.__NECTAR_CHARACTER_ADDED_CONN
+if previousCharacterConnection then
+	pcall(function() previousCharacterConnection:Disconnect() end)
+end
+env.__NECTAR_CHARACTER_ADDED_CONN = LocalPlayer.CharacterAdded:Connect(characterAdded)
 
 local prevConn = env.__NECTAR_ANTI_AFK_CONN
 if prevConn then
@@ -165,23 +204,23 @@ env.__NECTAR_ANTI_AFK_CONN = LocalPlayer.Idled:Connect(function()
 	end)
 end)
 
-if not env.__NECTAR_ANTI_AFK_WORKER then
-	env.__NECTAR_ANTI_AFK_WORKER = true
-
-	task_spawn(function()
-		while LocalPlayer.Parent do
-			task_wait(45)
-			if actives[ANTI_AFK_KEY] == true then
-				pcall(jiggle)
-			end
+task_spawn(function()
+	while LocalPlayer.Parent and env.__NECTAR_CLIENT_WORKER_ID == workerId do
+		task_wait(45)
+		if LocalPlayer.Parent and env.__NECTAR_CLIENT_WORKER_ID == workerId
+			and actives[ANTI_AFK_KEY] == true then
+			pcall(jiggle)
 		end
-		env.__NECTAR_ANTI_AFK_WORKER = false
-	end)
-end
+	end
+end)
 
-if writefile then
+if type(writefile) == "function" then
 	task_spawn(function()
-		while task_wait(10) do
+		while LocalPlayer.Parent and env.__NECTAR_CLIENT_WORKER_ID == workerId do
+			task_wait(10)
+			if env.__NECTAR_CLIENT_WORKER_ID ~= workerId then
+				break
+			end
 			saveConfig()
 		end
 	end)
